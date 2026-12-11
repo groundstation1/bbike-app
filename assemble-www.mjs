@@ -13,7 +13,7 @@
  * (The brouter-web fork sources remain in the repo for reference but are no
  * longer used by the app.)
  */
-import { existsSync, rmSync, mkdirSync, cpSync, copyFileSync, readdirSync } from 'node:fs';
+import { existsSync, rmSync, mkdirSync, cpSync, copyFileSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -35,6 +35,11 @@ mkdirSync(www, { recursive: true });
 for (const f of readdirSync(join(root, 'app'))) {
     cpSync(join(root, 'app', f), join(www, f), { recursive: true });
 }
+
+// stamp the app's own files, so a browser never mixes a new page with an old script or stylesheet
+const stamp = Date.now().toString(36);
+const page = join(www, 'index.html');
+writeFileSync(page, readFileSync(page, 'utf8').replace(/(app\.(?:css|js))"/g, `$1?v=${stamp}"`));
 
 // leaflet runtime (js, css, images/)
 cpSync(join(root, 'node_modules/leaflet/dist'), join(www, 'leaflet'), { recursive: true });

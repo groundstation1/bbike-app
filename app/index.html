@@ -6,7 +6,9 @@
             name="viewport"
             content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
         />
-        <meta name="theme-color" content="#1b5e20" />
+        <meta name="theme-color" content="#eceee9" media="(prefers-color-scheme: light)" />
+        <meta name="theme-color" content="#0f1211" media="(prefers-color-scheme: dark)" />
+        <meta name="color-scheme" content="light dark" />
         <meta name="mobile-web-app-capable" content="yes" />
         <meta name="apple-mobile-web-app-capable" content="yes" />
         <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -18,47 +20,90 @@
     <body>
         <div id="map"></div>
 
-        <!-- Trip planner card (top) -->
+        <!-- Trip planner card (top). Collapsed once a route is shown: one line, tap to edit -->
         <div id="planner" class="planner">
-            <button id="plannerToggle" class="planner-head" type="button" aria-expanded="true">
-                <span id="plannerSummary" class="planner-summary">Plan a route</span>
-                <svg class="planner-chevron" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-                    <path fill="currentColor" d="M7 10l5 5 5-5z" />
-                </svg>
+            <button id="plannerToggle" class="planner-head" type="button" aria-expanded="false">
+                <span class="planner-route">
+                    <span id="plannerSummary" class="planner-summary">Plan a route</span>
+                    <span id="plannerSub" class="planner-sub"></span>
+                </span>
+                <span class="planner-edit">Edit</span>
             </button>
             <div id="plannerBody" class="planner-body">
+                <div id="modes" class="modes" role="group" aria-label="Travel mode"></div>
                 <div id="stops" class="stops"><!-- stop rows injected here --></div>
-                <button id="addStop" class="add-stop" type="button"><span class="ico">+</span> Add stop</button>
+                <div class="planner-tools">
+                    <button id="addStop" class="tool" type="button">
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <path fill="currentColor" d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z" />
+                        </svg>
+                        Stop
+                    </button>
+                    <button id="reverseBtn" class="tool" type="button">
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <path fill="currentColor" d="M7 4 3 8l4 4V9h9V7H7V4zm10 8v3H8v2h9v3l4-4-4-4z" />
+                        </svg>
+                        Reverse
+                    </button>
+                    <button id="clearBtn" class="tool ghost" type="button">Clear</button>
+                </div>
             </div>
         </div>
 
-        <!-- Floating actions -->
-        <button id="locateBtn" class="fab" type="button" title="My location" aria-label="My location">
-            <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
-                <path
-                    fill="currentColor"
-                    d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm9 3h-2.06A7 7 0 0 0 13 5.06V3h-2v2.06A7 7 0 0 0 5.06 11H3v2h2.06A7 7 0 0 0 11 18.94V21h2v-2.06A7 7 0 0 0 18.94 13H21v-2Zm-9 6a5 5 0 1 1 0-10 5 5 0 0 1 0 10Z"
-                />
-            </svg>
-        </button>
+        <!-- Floating actions, above the sheet -->
+        <div class="fabs">
+            <button id="locateBtn" class="fab" type="button" title="My location" aria-label="My location">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                        fill="currentColor"
+                        d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm9 3h-2.06A7 7 0 0 0 13 5.06V3h-2v2.06A7 7 0 0 0 5.06 11H3v2h2.06A7 7 0 0 0 11 18.94V21h2v-2.06A7 7 0 0 0 18.94 13H21v-2Zm-9 6a5 5 0 1 1 0-10 5 5 0 0 1 0 10Z"
+                    />
+                </svg>
+            </button>
+        </div>
 
-        <!-- Result bottom sheet -->
+        <!-- Result bottom sheet: the chrome (handle, stats, choices, actions) peeks; drag up for the details -->
         <div id="sheet" class="sheet" aria-hidden="true">
-            <div id="sheetHandle" class="sheet-handle"><span></span></div>
-            <div id="alts" class="alts"></div>
-            <div class="sheet-summary">
-                <div class="stat">
-                    <div class="stat-val" id="statDist">–</div>
-                    <div class="stat-lbl">Distance</div>
+            <button id="moreBtn" class="more" type="button" aria-label="More" aria-haspopup="true">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                        fill="currentColor"
+                        d="M6 10.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Zm6 0a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Zm6 0a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Z"
+                    />
+                </svg>
+            </button>
+            <div id="moreMenu" class="menu" hidden>
+                <button id="textBtn" type="button">Larger map text</button>
+                <button id="gpxBtn" type="button">Save as GPX</button>
+            </div>
+            <div id="sheetChrome" class="sheet-chrome">
+                <div class="sheet-handle"><span></span></div>
+                <div class="sheet-summary">
+                    <div class="stat">
+                        <div class="stat-val" id="statDist">–</div>
+                        <div class="stat-lbl">distance</div>
+                    </div>
+                    <div class="stat">
+                        <div class="stat-val" id="statTime">–</div>
+                        <div class="stat-lbl" id="statTimeLbl">riding time</div>
+                    </div>
+                    <div class="stat">
+                        <div class="stat-val" id="statAscend">–</div>
+                        <div class="stat-lbl">climbing</div>
+                    </div>
                 </div>
-                <div class="stat">
-                    <div class="stat-val" id="statTime">–</div>
-                    <div class="stat-lbl">Est. time</div>
-                </div>
-                <div class="stat">
-                    <div class="stat-val" id="statAscend">–</div>
-                    <div class="stat-lbl">Ascent</div>
-                </div>
+            </div>
+            <div id="alts" class="alts" role="tablist" aria-label="Route choices"></div>
+            <div class="sheet-actions">
+                <button id="rideBtn" class="btn primary" type="button" hidden>
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path
+                            fill="currentColor"
+                            d="M9 1h6v2H9zm3 3a8 8 0 1 0 0 16 8 8 0 0 0 0-16Zm0 2a6 6 0 0 1 0 12V12H6a6 6 0 0 1 6-6Z"
+                        />
+                    </svg>
+                    Ride with the watch
+                </button>
             </div>
             <div class="sheet-body">
                 <div class="section">
@@ -69,6 +114,7 @@
                     <div class="section-title">Surface</div>
                     <div id="surfaceBar" class="surface-bar"></div>
                     <div id="surfaceLegend" class="surface-legend"></div>
+                    <div class="hint">Touch a surface to see where it is on the route.</div>
                 </div>
             </div>
         </div>
@@ -79,11 +125,5 @@
         <script src="leaflet/leaflet.js"></script>
         <script src="sortable.min.js"></script>
         <script src="app.js"></script>
-
-        <!-- ===== 🎨 CARTOON TILES EXPERIMENT (remove this line + app/experiments/ to delete) ===== -->
-        <script src="experiments/cartoon-tiles.js"></script>
-        <!-- 🖌️ local-GPU full-screen variant (free, no API) -->
-        <script src="experiments/cartoon-screen.js"></script>
-        <!-- ===== end cartoon tiles experiment ===== -->
     </body>
 </html>

@@ -18,7 +18,61 @@
             '<a href="https://www.cyclosm.org/">CyclOSM</a> · routing <a href="https://brouter.de">BRouter</a>',
     };
 
+    // travel modes: the bundled chaos profile (uploaded), or brouter.de's own profiles
+    var MODES = [
+        {
+            id: 'chaos',
+            label: 'Chaos',
+            title: 'Chaos Bike Berlin: quiet streets, no cobbles',
+            profile: null,
+            verb: 'by bike',
+        },
+        {
+            id: 'bike',
+            label: 'Bike',
+            title: 'Trekking bike: cycle paths and calm roads',
+            profile: 'trekking',
+            verb: 'by bike',
+        },
+        {
+            id: 'fast',
+            label: 'Fast',
+            title: 'Fast bike: direct, takes main roads',
+            profile: 'fastbike',
+            verb: 'by fast bike',
+        },
+        {
+            id: 'foot',
+            label: 'Foot',
+            title: 'On foot: footpaths, parks, steps',
+            profile: 'hiking-mountain',
+            verb: 'on foot',
+        },
+    ];
+    var store = {
+        get: function (k, d) {
+            try {
+                var v = localStorage.getItem('cbb.' + k);
+                return v == null ? d : JSON.parse(v);
+            } catch (e) {
+                return d;
+            }
+        },
+        set: function (k, v) {
+            try {
+                localStorage.setItem('cbb.' + k, JSON.stringify(v));
+            } catch (e) {
+                /* private mode */
+            }
+        },
+    };
+
     var state = {
+        mode: store.get('mode', 'chaos'),
+        here: null, // the latest GPS fix: L.LatLng
+        hereAcc: 0,
+        hereLayer: null,
+        watching: false,
         rows: [], // { latlng, name, marker }
         customId: null,
         routeLayer: null,
@@ -28,6 +82,7 @@
         altIdx: 0, // 0 = main route, 1..3 = alternatives
         surfaceSegments: null, // { groupName: [ [latlng,...], ... ] }
         hoverLayer: null,
+        lastRoute: null, // { coords: [[lon, lat, ele], ...], dist, time }
     };
 
     var map, $stops, $sheet, busyEl;
@@ -73,7 +128,7 @@
     // ---------- map ----------
     function initMap() {
         map = L.map('map', { zoomControl: false, attributionControl: true }).setView(CONFIG.center, CONFIG.zoom);
-        L.tileLayer(CONFIG.tiles, { maxZoom: 20, subdomains: 'abc', attribution: CONFIG.tilesAttr }).addTo(map);
+        setTiles();
         L.control.zoom({ position: 'bottomright' }).addTo(map);
         map.on('click', function (e) {
             addPointFromMap(e.latlng);
@@ -81,10 +136,27 @@
         window.cbbMap = map; // handle for debugging / e2e checks
     }
 
+    // CyclOSM has no high-resolution tiles. Sharp: on a dense screen the next zoom level's tiles at half size
+    // (crisp, smaller type). Large text: the tiles as they are, scaled up (soft on a phone)
+    var tiles;
+    function setTiles() {
+        var sharp = store.get('sharp', true) && (window.devicePixelRatio || 1) > 1.4;
+        if (tiles) map.removeLayer(tiles);
+        tiles = L.tileLayer(CONFIG.tiles, {
+            maxZoom: 20,
+            maxNativeZoom: 20,
+            subdomains: 'abc',
+            detectRetina: sharp,
+            attribution: CONFIG.tilesAttr,
+        }).addTo(map);
+        var b = el('textBtn');
+        if (b) b.textContent = store.get('sharp', true) ? 'Larger map text' : 'Sharper map';
+    }
+
     function wpColor(i, n) {
-        if (i === 0) return '#2e7d32'; // start
-        if (i === n - 1) return '#d63e2a'; // end
-        return '#1e88e5'; // via
+        if (i === 0) return '#1f7a3a'; // start
+        if (i === n - 1) return '#d6452f'; // end
+        return '#2f6fdb'; // via
     }
     function wpIcon(label, color) {
         return L.divIcon({
@@ -118,9 +190,7 @@
                 row.marker.on('dragend', function () {
                     var ll = row.marker.getLatLng();
                     row.latlng = ll;
-                    row.name = ll.lat.toFixed(5) + ', ' + ll.lng.toFixed(5);
-                    var inp = row.dom && row.dom.input;
-                    if (inp) inp.value = row.name;
+                    nameRow(row, ll);
                     // ignore the click Leaflet may emit right after a drag
                     setTimeout(function () {
                         row.marker._dragging = false;
@@ -130,7 +200,19 @@
                 // tap a placed waypoint to delete it (marker clicks don't reach the map)
                 row.marker.on('click', function () {
                     if (row.marker._dragging) return;
-                    clearOrRemoveRow(state.rows.indexOf(row));
+                    var div = document.createElement('div');
+                    div.className = 'pin-pop';
+                    div.innerHTML =
+                        '<div class="pin-name"></div><button type="button" class="btn secondary small">Remove</button>';
+                    div.firstChild.textContent = shortName(row);
+                    div.lastChild.addEventListener('click', function () {
+                        map.closePopup();
+                        clearOrRemoveRow(state.rows.indexOf(row));
+                    });
+                    L.popup({ offset: [0, -22], closeButton: false, className: 'cbb-popup' })
+                        .setLatLng(row.latlng)
+                        .setContent(div)
+                        .openOn(map);
                 });
             } else {
                 row.marker.setLatLng(row.latlng);
@@ -151,12 +233,49 @@
         '<circle cx="7" cy="15" r="1.4"/><circle cx="13" cy="15" r="1.4"/></g></svg>';
 
     function placeholderFor(i, n) {
-        return i === 0 ? 'Start — address, map tap or 📍' : i === n - 1 ? 'Destination' : 'Stop';
+        return i === 0 ? 'Start: address or tap the map' : i === n - 1 ? 'Where to?' : 'Stop on the way';
+    }
+
+    // a pin gets the name of the street it is on (Photon reverse), "Pin" until then
+    function nameRow(row, ll) {
+        row.name = 'Pin';
+        if (row.dom && row.dom.input) row.dom.input.value = '';
+        if (row.dom && row.dom.input) row.dom.input.placeholder = 'Finding the street…';
+        fetch(
+            CONFIG.photon.replace('/api/', '/reverse') +
+                '?lat=' +
+                ll.lat.toFixed(6) +
+                '&lon=' +
+                ll.lng.toFixed(6) +
+                '&limit=1&lang=de'
+        )
+            .then(function (r) {
+                return r.json();
+            })
+            .then(function (d) {
+                var f = d && d.features && d.features[0];
+                if (!f || row.latlng !== ll) return;
+                var p = f.properties || {};
+                var street = [p.street, p.housenumber].filter(Boolean).join(' ');
+                row.name = street || p.name || p.district || p.city || 'Pin';
+                if (p.district && row.name !== p.district) row.name += ', ' + p.district;
+            })
+            .catch(function () {})
+            .then(function () {
+                if (row.dom && row.dom.input && row.latlng === ll) {
+                    row.dom.input.value = row.name === 'Pin' ? ll.lat.toFixed(5) + ', ' + ll.lng.toFixed(5) : row.name;
+                    refreshDecorations();
+                }
+                updateSummary();
+            });
     }
 
     function buildRows() {
         ensureMinRows();
         $stops.innerHTML = '';
+        Array.prototype.forEach.call(document.querySelectorAll('.planner > .suggest'), function (n) {
+            n.remove();
+        });
         var n = state.rows.length;
         state.rows.forEach(function (row, i) {
             var wrap = document.createElement('div');
@@ -184,7 +303,8 @@
             act.type = 'button';
             act.innerHTML =
                 '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M19 6.4 17.6 5 12 10.6 6.4 5 5 6.4 10.6 12 5 17.6 6.4 19 12 13.4 17.6 19 19 17.6 13.4 12z"/></svg>';
-            act.title = 'Clear / remove';
+            act.title = 'Remove';
+            act.setAttribute('aria-label', 'Remove this stop');
 
             var suggest = document.createElement('div');
             suggest.className = 'suggest';
@@ -199,8 +319,18 @@
                 }, 260)
             );
             input.addEventListener('focus', function () {
-                if (input.value.trim().length >= 3) geocode(input.value.trim(), row);
+                if (row.latlng) input.select();
+                geocode(row.latlng ? '' : input.value.trim(), row);
             });
+            input.addEventListener('keydown', function (e) {
+                if (e.key === 'Enter' && row.items && row.items.length) {
+                    e.preventDefault();
+                    choose(row, row.items[0]);
+                } else if (e.key === 'Escape') {
+                    input.blur();
+                }
+            });
+            input.enterKeyHint = 'search';
             input.addEventListener('blur', function () {
                 setTimeout(function () {
                     suggest.style.display = 'none';
@@ -214,10 +344,12 @@
             wrap.appendChild(dot);
             wrap.appendChild(input);
             wrap.appendChild(act);
-            wrap.appendChild(suggest);
+            // the list hangs under the whole planner card, outside its scrolling body
+            el('planner').appendChild(suggest);
             $stops.appendChild(wrap);
         });
 
+        $stops.classList.toggle('single', n < 3 && !state.rows[0].latlng && !state.rows[1].latlng);
         // drag-and-drop reorder (touch + mouse), dragging only via the grip
         if (state.sortable) state.sortable.destroy();
         state.sortable = Sortable.create($stops, {
@@ -299,78 +431,145 @@
         return best;
     }
 
-    function addPointFromMap(latlng) {
-        var name = latlng.lat.toFixed(5) + ', ' + latlng.lng.toFixed(5);
-        var i = firstEmptyIndex();
-        if (i !== -1) {
-            // fill the first empty slot (e.g. initial start/destination)
-            setRow(i, latlng, name);
+    function addPointFromMap(latlng, force) {
+        if (!force && el('planner').classList.contains('collapsed') && state.lastRoute) {
+            // with a route on screen a stray tap would add a stop: say how instead
+            toast('Long-press the map to add a stop');
             return;
         }
-        // all stops set -> insert where it best fits along the route
-        i = bestInsertionIndex(latlng);
-        state.rows.splice(i, 0, { latlng: null, name: '', marker: null });
-        buildRows();
-        setRow(i, latlng, name);
+        var i = firstEmptyIndex();
+        if (i === -1) {
+            // all stops set -> insert where it best fits along the route
+            i = bestInsertionIndex(latlng);
+            state.rows.splice(i, 0, { latlng: null, name: '', marker: null });
+            buildRows();
+        }
+        setRow(i, latlng, 'Pin');
+        nameRow(state.rows[i], latlng);
+        autoStart();
     }
 
     // ---------- geocoding (Photon) ----------
+    var geoSeq = 0;
     function geocode(q, row) {
         var box = row.dom.suggest;
-        if (q.length < 3) {
-            box.style.display = 'none';
+        if (q.length < 2) {
+            renderStarters(row);
             return;
         }
-        var c = map.getCenter();
+        var c = state.here || map.getCenter();
         var url =
             CONFIG.photon +
             '?q=' +
             encodeURIComponent(q) +
-            '&limit=6&lang=en&lat=' +
+            '&limit=8&lang=de&lat=' +
             c.lat.toFixed(4) +
             '&lon=' +
-            c.lng.toFixed(4);
+            c.lng.toFixed(4) +
+            '&location_bias_scale=0.4&zoom=12';
+        var seq = ++geoSeq;
         fetch(url)
             .then(function (r) {
                 return r.json();
             })
             .then(function (data) {
-                renderSuggest(row, (data && data.features) || []);
+                if (seq !== geoSeq || document.activeElement !== row.dom.input) return; // a newer search, or gone
+                var seen = {},
+                    items = [];
+                ((data && data.features) || []).forEach(function (f) {
+                    var lab = labelFor(f.properties || {});
+                    var key = lab.main + '|' + lab.sub;
+                    if (seen[key]) return;
+                    seen[key] = 1;
+                    var co = f.geometry.coordinates,
+                        ll = L.latLng(co[1], co[0]);
+                    // the same name close by (a bridge, its bus stops, its street): one entry is enough
+                    for (var k = 0; k < items.length; k++)
+                        if (items[k].main === lab.main && items[k].ll.distanceTo(ll) < 300) return;
+                    items.push({ main: lab.main, sub: lab.sub, ll: ll });
+                });
+                renderSuggest(row, items.slice(0, 6), items.length ? '' : 'Nothing found for “' + q + '”');
             })
             .catch(function () {
-                /* offline / network: ignore */
+                if (seq === geoSeq) renderSuggest(row, [], 'No connection to the address search');
             });
+    }
+    // an empty field: your location and the places you went to lately
+    function renderStarters(row) {
+        var items = [{ main: 'My location', sub: state.here ? 'where you are now' : 'uses the GPS', here: true }];
+        store.get('recent', []).forEach(function (r) {
+            items.push({ main: r.main, sub: r.sub, ll: L.latLng(r.lat, r.lng), recent: true });
+        });
+        renderSuggest(row, items);
+    }
+    function remember(item) {
+        if (item.here) return;
+        var list = store.get('recent', []).filter(function (r) {
+            return r.main !== item.main || r.sub !== item.sub;
+        });
+        list.unshift({ main: item.main, sub: item.sub, lat: +item.ll.lat.toFixed(6), lng: +item.ll.lng.toFixed(6) });
+        store.set('recent', list.slice(0, 6));
+    }
+    function choose(row, item) {
+        var i = state.rows.indexOf(row);
+        row.dom.suggest.style.display = 'none';
+        row.dom.input.blur();
+        if (item.here) {
+            withHere(function (ll) {
+                setRow(state.rows.indexOf(row), ll, 'My location');
+            });
+            return;
+        }
+        remember(item);
+        setRow(i, item.ll, item.main + (item.sub ? ', ' + item.sub : ''));
+        if (activeLatLngs().length < 2) map.setView(item.ll, Math.max(map.getZoom(), 15));
+        autoStart();
     }
 
     function labelFor(p) {
-        var main = p.name || [p.street, p.housenumber].filter(Boolean).join(' ') || p.city || 'Unnamed';
-        var sub = [p.postcode, p.city, p.state, p.country].filter(Boolean).join(', ');
-        return { main: main, sub: sub };
+        var street = [p.street, p.housenumber].filter(Boolean).join(' ');
+        var main = p.name || street || p.city || 'Unnamed';
+        var where = [p.name && street ? street : '', p.district || p.locality, p.city !== main ? p.city : ''];
+        if (p.country && p.country !== 'Deutschland' && p.country !== 'Germany') where.push(p.country);
+        return { main: main, sub: where.filter(Boolean).join(', ') };
     }
 
-    function renderSuggest(row, features) {
+    var PIN_SVG =
+        '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2a7 7 0 0 0-7 7c0 5.2 7 13 7 13s7-7.8 7-13a7 7 0 0 0-7-7Zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5Z"/></svg>';
+    var HERE_SVG =
+        '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm9 3h-2.06A7 7 0 0 0 13 5.06V3h-2v2.06A7 7 0 0 0 5.06 11H3v2h2.06A7 7 0 0 0 11 18.94V21h2v-2.06A7 7 0 0 0 18.94 13H21v-2Z"/></svg>';
+    var CLOCK_SVG =
+        '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16Zm.5-13H11v6l5.2 3.2.8-1.3-4.5-2.7V7Z"/></svg>';
+    function renderSuggest(row, items, empty) {
         var box = row.dom.suggest;
         box.innerHTML = '';
-        if (!features.length) {
-            box.style.display = 'none';
+        row.items = items;
+        if (!items.length) {
+            if (!empty) {
+                box.style.display = 'none';
+                return;
+            }
+            box.innerHTML = '<div class="suggest-empty"></div>';
+            box.firstChild.textContent = empty;
+            box.style.display = 'block';
             return;
         }
-        features.forEach(function (f) {
-            var p = f.properties || {};
-            var lab = labelFor(p);
+        var from = state.here || null;
+        items.forEach(function (it) {
             var item = document.createElement('div');
-            item.className = 'suggest-item';
-            item.innerHTML = '<div class="s-main"></div><div class="s-sub"></div>';
-            item.querySelector('.s-main').textContent = lab.main;
-            item.querySelector('.s-sub').textContent = lab.sub;
-            item.addEventListener('mousedown', function (e) {
+            item.className = 'suggest-item' + (it.here ? ' here' : '');
+            item.innerHTML =
+                '<span class="s-ico">' +
+                (it.here ? HERE_SVG : it.recent ? CLOCK_SVG : PIN_SVG) +
+                '</span>' +
+                '<span class="s-text"><span class="s-main"></span><span class="s-sub"></span></span><span class="s-dist"></span>';
+            item.querySelector('.s-main').textContent = it.main;
+            item.querySelector('.s-sub').textContent = it.sub;
+            if (from && it.ll) item.querySelector('.s-dist').textContent = fmtDist(from.distanceTo(it.ll));
+            // pointerdown: before the field loses focus
+            item.addEventListener('pointerdown', function (e) {
                 e.preventDefault();
-                var co = f.geometry.coordinates;
-                var ll = L.latLng(co[1], co[0]);
-                var i = state.rows.indexOf(row);
-                setRow(i, ll, lab.main + (lab.sub ? ', ' + lab.sub : ''));
-                box.style.display = 'none';
-                map.setView(ll, Math.max(map.getZoom(), 14));
+                choose(row, it);
             });
             box.appendChild(item);
         });
@@ -378,36 +577,87 @@
     }
 
     // ---------- current location ----------
-    function locate() {
+    // once allowed, the GPS is followed: a dot with its accuracy; "My location" means the latest fix
+    function follow(then) {
         if (!navigator.geolocation) {
-            toast('Geolocation not available');
+            toast('No location on this device');
             return;
         }
-        var fab = el('locateBtn');
-        fab.classList.add('locating');
-        navigator.geolocation.getCurrentPosition(
+        if (state.watching) {
+            if (then && state.here) then(state.here);
+            else if (then) state.waitingHere = then;
+            return;
+        }
+        state.watching = true;
+        state.waitingHere = then;
+        navigator.geolocation.watchPosition(
             function (pos) {
-                fab.classList.remove('locating');
                 var ll = L.latLng(pos.coords.latitude, pos.coords.longitude);
-                if (state.meMarker) map.removeLayer(state.meMarker);
-                state.meMarker = L.circleMarker(ll, {
-                    radius: 7,
-                    color: '#fff',
-                    weight: 2,
-                    fillColor: '#1e88e5',
-                    fillOpacity: 1,
-                }).addTo(map);
-                map.setView(ll, Math.max(map.getZoom(), 15));
-                var i = firstEmptyIndex();
-                if (i === -1) i = 0; // replace start if all full
-                setRow(i, ll, 'My location');
+                state.here = ll;
+                state.hereAcc = pos.coords.accuracy || 0;
+                drawHere();
+                el('locateBtn').classList.remove('locating');
+                if (state.waitingHere) {
+                    var f = state.waitingHere;
+                    state.waitingHere = null;
+                    f(ll);
+                }
             },
             function (err) {
-                fab.classList.remove('locating');
-                toast(err.code === 1 ? 'Location permission denied' : 'Could not get location');
+                state.watching = false;
+                el('locateBtn').classList.remove('locating');
+                state.waitingHere = null;
+                toast(err.code === 1 ? 'Location is not allowed for this app' : 'No location fix yet');
             },
-            { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 }
+            { enableHighAccuracy: true, timeout: 20000, maximumAge: 10000 }
         );
+    }
+    function withHere(f) {
+        if (state.here) return f(state.here);
+        el('locateBtn').classList.add('locating');
+        follow(f);
+    }
+    function drawHere() {
+        if (!state.hereLayer) {
+            state.hereAccLayer = L.circle(state.here, {
+                radius: state.hereAcc,
+                className: 'here-acc',
+                interactive: false,
+            }).addTo(map);
+            state.hereLayer = L.marker(state.here, {
+                icon: L.divIcon({
+                    className: '',
+                    html: '<div class="here-dot"></div>',
+                    iconSize: [22, 22],
+                    iconAnchor: [11, 11],
+                }),
+                interactive: false,
+                keyboard: false,
+            }).addTo(map);
+        } else {
+            state.hereLayer.setLatLng(state.here);
+            state.hereAccLayer.setLatLng(state.here).setRadius(state.hereAcc);
+        }
+        // a start that is "My location" moves along with you, until a route is planned
+        var r0 = state.rows[0];
+        if (r0 && r0.name === 'My location' && !state.lastRoute) {
+            r0.latlng = state.here;
+            refreshMarkers();
+        }
+    }
+    function locate() {
+        withHere(function (ll) {
+            map.setView(ll, Math.max(map.getZoom(), 16));
+            if (!activeLatLngs().length) setRow(0, ll, 'My location');
+        });
+    }
+    // a destination but no start: start where you are
+    function autoStart() {
+        var set = activeLatLngs();
+        if (set.length !== 1 || state.rows[0].latlng) return;
+        withHere(function (ll) {
+            if (!state.rows[0].latlng) setRow(0, ll, 'My location');
+        });
     }
 
     // ---------- profile ----------
@@ -449,17 +699,26 @@
     }
     function updateSummary() {
         var set = activeLatLngs();
-        var s = el('plannerSummary');
+        var s = el('plannerSummary'),
+            sub = el('plannerSub');
         if (!s) return;
         if (set.length === 0) {
             s.textContent = 'Plan a route';
         } else if (set.length === 1) {
             s.textContent = shortName(set[0]);
         } else {
-            var via = set.length - 2;
-            s.textContent =
-                shortName(set[0]) + ' → ' + shortName(set[set.length - 1]) + (via > 0 ? '  · +' + via : '');
+            s.textContent = shortName(set[0]) + ' → ' + shortName(set[set.length - 1]);
         }
+        var via = Math.max(0, set.length - 2),
+            r = state.lastRoute;
+        sub.textContent =
+            (r ? fmtDist(r.dist) + ' · ' + fmtTime(r.time) + ' ' + mode().verb : '') +
+            (via ? (r ? ' · ' : '') + via + (via === 1 ? ' stop' : ' stops') + ' on the way' : '');
+    }
+    function setPlanner(open) {
+        var p = el('planner');
+        p.classList.toggle('collapsed', !open);
+        el('plannerToggle').setAttribute('aria-expanded', String(open));
     }
 
     function route() {
@@ -480,7 +739,7 @@
                 '/brouter?lonlats=' +
                 lonlats +
                 '&profile=' +
-                state.customId +
+                profileId() +
                 '&alternativeidx=' +
                 state.altIdx +
                 '&format=geojson';
@@ -504,9 +763,11 @@
                     busy(false);
                     // profile may have expired on the server → re-upload once and retry
                     if (/profile/i.test(String(e.message))) {
-                        uploadProfile().then(doRoute).catch(function () {
-                            toast('Routing unavailable');
-                        });
+                        uploadProfile()
+                            .then(doRoute)
+                            .catch(function () {
+                                toast('Routing unavailable');
+                            });
                     } else if (state.altIdx > 0) {
                         // this alternative doesn't exist for the trip → fall back to main
                         state.altIdx = 0;
@@ -518,14 +779,54 @@
                     }
                 });
         };
-        if (!state.customId) {
-            uploadProfile().then(doRoute).catch(function () {
-                toast('Could not load routing profile');
-            });
+        if (!profileId()) {
+            uploadProfile()
+                .then(doRoute)
+                .catch(function () {
+                    toast('Could not load routing profile');
+                });
         } else {
             doRoute();
         }
     }
+
+    function mode() {
+        for (var i = 0; i < MODES.length; i++) if (MODES[i].id === state.mode) return MODES[i];
+        return MODES[0];
+    }
+    function profileId() {
+        return mode().profile || state.customId;
+    }
+    function buildModes() {
+        var host = el('modes');
+        host.innerHTML = '';
+        MODES.forEach(function (m) {
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'mode' + (m.id === state.mode ? ' active' : '');
+            b.innerHTML = MODE_ICON[m.id] + '<span></span>';
+            b.querySelector('span').textContent = m.label;
+            b.title = m.title;
+            b.setAttribute('aria-pressed', String(m.id === state.mode));
+            b.addEventListener('click', function () {
+                if (state.mode === m.id) return;
+                state.mode = m.id;
+                store.set('mode', m.id);
+                state.altIdx = 0;
+                updateAlts();
+                buildModes();
+                toast(m.title);
+                route();
+            });
+            host.appendChild(b);
+        });
+    }
+    var MODE_ICON = {
+        chaos: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M5 20.5A3.5 3.5 0 1 1 5 13.5a3.5 3.5 0 0 1 0 7Zm0-1.5a2 2 0 1 0 0-4 2 2 0 0 0 0 4Zm14 1.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Zm0-1.5a2 2 0 1 0 0-4 2 2 0 0 0 0 4ZM15 5.5a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3ZM10.6 8.1 8.3 10.4 11 12.6V17H9.5v-3.7L6.3 10.8a1.3 1.3 0 0 1-.1-1.9l3.4-3.4a1.3 1.3 0 0 1 1.9 0L13.8 7.8c.7.7 1.6 1.2 2.7 1.2v1.5c-1.6 0-3-.7-4-1.7l-1.9-.7Z"/><path fill="currentColor" d="M17.5 3l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6z"/></svg>',
+        bike: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M5 20.5A3.5 3.5 0 1 1 5 13.5a3.5 3.5 0 0 1 0 7Zm0-1.5a2 2 0 1 0 0-4 2 2 0 0 0 0 4Zm14 1.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Zm0-1.5a2 2 0 1 0 0-4 2 2 0 0 0 0 4ZM15 5.5a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3ZM10.6 8.1 8.3 10.4 11 12.6V17H9.5v-3.7L6.3 10.8a1.3 1.3 0 0 1-.1-1.9l3.4-3.4a1.3 1.3 0 0 1 1.9 0L13.8 7.8c.7.7 1.6 1.2 2.7 1.2v1.5c-1.6 0-3-.7-4-1.7l-1.9-.7Z"/></svg>',
+        fast: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M5 20.5A3.5 3.5 0 1 1 5 13.5a3.5 3.5 0 0 1 0 7Zm0-1.5a2 2 0 1 0 0-4 2 2 0 0 0 0 4Zm14 1.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Zm0-1.5a2 2 0 1 0 0-4 2 2 0 0 0 0 4ZM15 5.5a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3ZM10.6 8.1 8.3 10.4 11 12.6V17H9.5v-3.7L6.3 10.8a1.3 1.3 0 0 1-.1-1.9l3.4-3.4a1.3 1.3 0 0 1 1.9 0L13.8 7.8c.7.7 1.6 1.2 2.7 1.2v1.5c-1.6 0-3-.7-4-1.7l-1.9-.7Z"/><path fill="currentColor" d="M1 6h5v1.4H1zm1 3h3v1.4H2z"/></svg>',
+        foot: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M13.5 5.5a2 2 0 1 0 0-4 2 2 0 0 0 0 4ZM9.8 8.9 7 23h2.1l1.8-8 2.1 2v6h2v-7.5l-2.1-2 .6-3A7.3 7.3 0 0 0 19 13v-2c-1.9 0-3.5-1-4.3-2.4l-1-1.6c-.4-.6-1-1-1.7-1-.3 0-.5.1-.8.1L6 8.3V13h2V9.6l1.8-.7"/></svg>',
+    };
 
     function clearRoute() {
         if (state.routeLayer) {
@@ -538,7 +839,10 @@
         }
         clearSurfaceHighlight();
         showAlts(false);
+        state.lastRoute = null;
         setSheet('hidden');
+        setPlanner(true);
+        updateSummary();
     }
 
     function drawRoute(geo) {
@@ -553,13 +857,18 @@
         clearSurfaceHighlight();
         if (state.routeLayer) map.removeLayer(state.routeLayer);
         if (state.casingLayer) map.removeLayer(state.casingLayer);
-        state.casingLayer = L.polyline(coords, { color: '#fff', weight: 8, opacity: 0.9 }).addTo(map);
-        state.routeLayer = L.polyline(coords, { color: '#2e7d32', weight: 5, opacity: 0.95 }).addTo(map);
-        map.fitBounds(state.routeLayer.getBounds(), { paddingTopLeft: [30, 150], paddingBottomRight: [30, 220] });
+        state.casingLayer = L.polyline(coords, { color: '#fff', weight: 9, opacity: 0.95 }).addTo(map);
+        state.routeLayer = L.polyline(coords, { color: '#1f7a3a', weight: 5, opacity: 1 }).addTo(map);
 
         var p = f.properties || {};
+        state.lastRoute = {
+            coords: f.geometry.coordinates,
+            dist: parseFloat(p['track-length'] || 0),
+            time: parseFloat(p['total-time'] || 0),
+        };
         el('statDist').textContent = fmtDist(parseFloat(p['track-length'] || 0));
         el('statTime').textContent = fmtTime(parseFloat(p['total-time'] || 0));
+        el('statTimeLbl').textContent = state.mode === 'foot' ? 'walking time' : 'riding time';
         el('statAscend').textContent = Math.round(parseFloat(p['filtered ascend'] || 0)) + ' m';
 
         buildElevation(f.geometry.coordinates);
@@ -568,14 +877,25 @@
         updateAlts();
         // open fully on the first route so alternatives + surface + elevation are
         // visible; keep the user's chosen state when only switching alternatives
-        if ($sheet.getAttribute('aria-hidden') === 'true') setSheet('open');
+        // a fresh route: planner folds to one line, the sheet peeks, the route fills the map between them
+        var fresh = $sheet.getAttribute('aria-hidden') === 'true';
+        if (!document.activeElement || !document.activeElement.classList.contains('stop-input')) setPlanner(false);
+        if (fresh) setSheet('collapsed');
+        updateSummary();
+        fitRoute();
+    }
+    function fitRoute() {
+        if (!state.routeLayer) return;
+        var top = el('planner').getBoundingClientRect().bottom + 24;
+        var peek = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--peek')) || 0;
+        map.fitBounds(state.routeLayer.getBounds(), { paddingTopLeft: [28, top], paddingBottomRight: [76, peek + 28] });
     }
 
     // ---------- elevation chart ----------
     function buildElevation(coords) {
         var host = el('elevation');
         if (!coords || coords.length < 2 || coords[0].length < 3) {
-            host.innerHTML = '<div style="color:#6b7686;font-size:13px">No elevation data</div>';
+            host.innerHTML = '<div class="empty">No elevation data</div>';
             return;
         }
         var W = 320,
@@ -653,7 +973,8 @@
     }
 
     function surfaceColor(name) {
-        for (var i = 0; i < SURFACE_GROUPS.length; i++) if (SURFACE_GROUPS[i].name === name) return SURFACE_GROUPS[i].color;
+        for (var i = 0; i < SURFACE_GROUPS.length; i++)
+            if (SURFACE_GROUPS[i].name === name) return SURFACE_GROUPS[i].color;
         return '#b0bec5';
     }
 
@@ -665,7 +986,7 @@
         legend.innerHTML = '';
         state.surfaceSegments = null;
         if (!messages || messages.length < 2) {
-            legend.innerHTML = '<div style="color:#6b7686;font-size:13px">No surface data</div>';
+            legend.innerHTML = '<div class="empty">No surface data</div>';
             return;
         }
         var header = messages[0];
@@ -779,14 +1100,23 @@
     }
 
     // ---------- bottom sheet ----------
+    // the peek: everything above the details (handle, numbers, choices, buttons)
+    function peekHeight() {
+        return $sheet.querySelector('.sheet-body').offsetTop;
+    }
+    function setPeek(on) {
+        document.documentElement.style.setProperty('--peek', on ? peekHeight() + 'px' : '0px');
+    }
     function setSheet(stateName) {
         $sheet.classList.remove('open', 'collapsed');
         if (stateName === 'hidden') {
             $sheet.setAttribute('aria-hidden', 'true');
+            setPeek(false);
             return;
         }
         $sheet.setAttribute('aria-hidden', 'false');
         $sheet.classList.add(stateName);
+        setPeek(true);
     }
     function toggleSheet() {
         if ($sheet.classList.contains('open')) setSheet('collapsed');
@@ -806,7 +1136,7 @@
         $sheet.addEventListener('transitionend', done);
     }
     function collapsedTranslate() {
-        return Math.max(0, $sheet.getBoundingClientRect().height - 172);
+        return Math.max(0, $sheet.getBoundingClientRect().height - peekHeight());
     }
     // drag the sheet from anywhere except the scrolling stats body / buttons
     function initSheetDrag() {
@@ -841,8 +1171,7 @@
             var t = Math.min(drag.collapsed, Math.max(0, drag.startT + dy));
             $sheet.classList.remove('dragging');
             var open;
-            if (!drag.moved)
-                open = !$sheet.classList.contains('open'); // tap = toggle
+            if (!drag.moved) open = !$sheet.classList.contains('open'); // tap = toggle
             else open = t < drag.collapsed / 2; // snap to nearer state
             drag = null;
             snapSheet(open);
@@ -853,14 +1182,214 @@
 
     function initPlannerFold() {
         el('plannerToggle').addEventListener('click', function () {
-            var p = el('planner');
-            var collapsed = p.classList.toggle('collapsed');
-            this.setAttribute('aria-expanded', String(!collapsed));
+            setPlanner(true);
+            if ($sheet.classList.contains('open')) setSheet('collapsed');
+        });
+        // back on the map: fold the planner again if there is a route
+        map.on('movestart', function () {
+            if (state.lastRoute && !document.activeElement.classList.contains('stop-input')) setPlanner(false);
         });
     }
 
+    // ---------- the route, out of the app ----------
+    function gpx() {
+        var r = state.lastRoute;
+        if (!r) return;
+        var set = activeLatLngs(),
+            name = set.length ? shortName(set[0]) + ' → ' + shortName(set[set.length - 1]) : 'Route';
+        var esc = function (t) {
+            return t.replace(/[<>&"]/g, function (c) {
+                return { '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c];
+            });
+        };
+        var pts = r.coords
+            .map(function (c) {
+                return (
+                    '<trkpt lat="' +
+                    c[1] +
+                    '" lon="' +
+                    c[0] +
+                    '">' +
+                    (c[2] != null ? '<ele>' + c[2] + '</ele>' : '') +
+                    '</trkpt>'
+                );
+            })
+            .join('');
+        var xml =
+            '<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="Chaos Bike Berlin" xmlns="http://www.topografix.com/GPX/1/1">' +
+            '<trk><name>' +
+            esc(name) +
+            '</name><trkseg>' +
+            pts +
+            '</trkseg></trk></gpx>';
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([xml], { type: 'application/gpx+xml' }));
+        a.download =
+            name
+                .replace(/[^\w\-→ ]+/g, '')
+                .replace(/ → /g, '-')
+                .replace(/\s+/g, '_') + '.gpx';
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(function () {
+            URL.revokeObjectURL(a.href);
+            a.remove();
+        }, 1000);
+    }
+    // inside the Android app: hand the route to Watchy Link, which takes the ride from there
+    function native() {
+        return window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform();
+    }
+    function plugin(name) {
+        var C = window.Capacitor;
+        return C.registerPlugin ? C.registerPlugin(name) : C.Plugins[name];
+    }
+
+    // ---------- other apps open places here (Chaos Bike as the phone's map app) ----------
+    // geo:52.5,13.4  geo:0,0?q=Oranienstraße 10  geo:52.5,13.4?q=52.5,13.4(Label)
+    // google.navigation:q=...&mode=b|w   shared text with a maps link or an address
+    function opened(o) {
+        if (!o || (!o.uri && !o.text)) return;
+        var uri = o.uri || '',
+            text = o.text || '',
+            q = '',
+            ll = null,
+            label = '';
+        var num = '(-?\\d{1,3}(?:\\.\\d+)?)\\s*,\\s*(-?\\d{1,3}(?:\\.\\d+)?)';
+        var m;
+        if (/^geo:/i.test(uri)) {
+            var parts = uri.slice(4).split('?'),
+                qs = parts[1] || '';
+            m = new RegExp('^' + num).exec(decodeURIComponent(parts[0]));
+            if (m && (+m[1] || +m[2])) ll = L.latLng(+m[1], +m[2]);
+            var qm = /(?:^|&)q=([^&]*)/.exec(qs);
+            if (qm) q = decodeURIComponent(qm[1].replace(/\+/g, ' '));
+        } else if (/^google\.navigation:/i.test(uri)) {
+            var nq = /[?:&]q=([^&]*)/.exec(uri);
+            if (nq) q = decodeURIComponent(nq[1].replace(/\+/g, ' '));
+            var md = /[?&]mode=(\w)/.exec(uri);
+            if (md && md[1] === 'w') setMode('foot');
+            if (md && md[1] === 'b' && state.mode === 'foot') setMode('chaos');
+        } else {
+            // shared text: coordinates in a link, else the words themselves as an address
+            m = new RegExp('[@=]' + num).exec(text) || new RegExp(num).exec(text);
+            q = text
+                .replace(/https?:\/\/\S+/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+            if (m) {
+                // coordinates in the link win; the words are only the label
+                ll = L.latLng(+m[1], +m[2]);
+                label = new RegExp(num).test(q) ? '' : q.slice(0, 60);
+                q = '';
+            }
+        }
+        if (q) {
+            var inq = new RegExp('^' + num + '\\s*(?:\\((.*)\\))?').exec(q);
+            if (inq) {
+                ll = L.latLng(+inq[1], +inq[2]);
+                label = inq[3] || '';
+                q = '';
+            }
+        }
+        var go = function (to, name) {
+            var last = state.rows.length - 1;
+            if (activeLatLngs().length >= 2) {
+                // a new trip: from where you are to there
+                state.rows.forEach(function (r) {
+                    if (r.marker) map.removeLayer(r.marker);
+                });
+                state.rows = [];
+                buildRows();
+                last = 1;
+            }
+            setRow(last, to, name);
+            map.setView(to, 15);
+            autoStart();
+        };
+        if (ll && !q) {
+            setPlanner(true);
+            go(ll, label || 'Pin');
+            if (!label) nameRow(state.rows[state.rows.length - 1], ll);
+            return;
+        }
+        if (!q) return;
+        var c = ll || state.here || map.getCenter();
+        fetch(
+            CONFIG.photon +
+                '?q=' +
+                encodeURIComponent(q) +
+                '&limit=5&lang=de&lat=' +
+                c.lat.toFixed(4) +
+                '&lon=' +
+                c.lng.toFixed(4)
+        )
+            .then(function (r) {
+                return r.json();
+            })
+            .then(function (d) {
+                var fs = (d && d.features) || [],
+                    f = fs[0];
+                // an address with a house number: the address itself, not a shop that is there
+                if (/\d/.test(q))
+                    for (var k = 0; k < fs.length; k++)
+                        if (fs[k].properties && fs[k].properties.housenumber && !fs[k].properties.name) {
+                            f = fs[k];
+                            break;
+                        }
+                if (!f) {
+                    toast('Could not find “' + q + '”');
+                    return;
+                }
+                var lab = labelFor(f.properties || {});
+                go(
+                    L.latLng(f.geometry.coordinates[1], f.geometry.coordinates[0]),
+                    lab.main + (lab.sub ? ', ' + lab.sub : '')
+                );
+            })
+            .catch(function () {
+                toast('No connection to the address search');
+            });
+    }
+    function setMode(id) {
+        state.mode = id;
+        store.set('mode', id);
+        buildModes();
+    }
+    function listenForOpens() {
+        if (!native()) return;
+        var P = plugin('Open');
+        P.insets().catch(function () {});
+        P.addListener('open', opened);
+        P.take().then(opened, function () {});
+    }
+
+    function ride() {
+        var r = state.lastRoute;
+        if (!r) return;
+        var set = activeLatLngs();
+        var args = {
+            route: JSON.stringify(
+                r.coords.map(function (c) {
+                    return [+c[0].toFixed(6), +c[1].toFixed(6)];
+                })
+            ),
+            name: set.length ? shortName(set[set.length - 1]) : '',
+        };
+        plugin('Watchy')
+            .ride(args)
+            .then(
+                function () {
+                    toast('The ride is on the watch');
+                },
+                function (e) {
+                    toast((e && e.message) || 'Watchy Link is not installed');
+                }
+            );
+    }
+
     // ---------- alternatives selector ----------
-    var ALT_LABELS = ['Main', 'Alt 1', 'Alt 2', 'Alt 3'];
+    var ALT_LABELS = ['Best', '2nd', '3rd', '4th'];
     function buildAlts() {
         var host = el('alts');
         host.innerHTML = '';
@@ -897,12 +1426,78 @@
         initMap();
         buildRows();
         buildAlts();
+        buildModes();
+        // location already allowed: show where you are from the start
+        if (navigator.permissions && navigator.permissions.query)
+            navigator.permissions
+                .query({ name: 'geolocation' })
+                .then(function (p) {
+                    if (p.state === 'granted')
+                        follow(function (ll) {
+                            if (!activeLatLngs().length) map.setView(ll, 15);
+                        });
+                })
+                .catch(function () {});
 
         el('addStop').addEventListener('click', function () {
-            state.rows.push({ latlng: null, name: '', marker: null });
+            // a new stop goes before the destination, ready to type
+            var at = Math.max(1, state.rows.length - 1);
+            state.rows.splice(at, 0, { latlng: null, name: '', marker: null });
             buildRows();
+            state.rows[at].dom.input.focus();
+        });
+        // long-press the map: a stop there, where it fits best along the way (also with the planner folded)
+        map.on('contextmenu', function (e) {
+            if (activeLatLngs().length < 2) return addPointFromMap(e.latlng, true);
+            var i = bestInsertionIndex(e.latlng);
+            if (i === 0) i = 1;
+            if (i === state.rows.length) i = state.rows.length - 1;
+            state.rows.splice(i, 0, { latlng: null, name: '', marker: null });
+            buildRows();
+            setRow(i, e.latlng, 'Pin');
+            nameRow(state.rows[i], e.latlng);
+            toast('Stop added. Drag it to move, tap it to remove');
         });
         el('locateBtn').addEventListener('click', locate);
+        el('reverseBtn').addEventListener('click', function () {
+            state.rows.reverse();
+            buildRows();
+            refreshMarkers();
+            route();
+        });
+        el('clearBtn').addEventListener('click', function () {
+            state.rows.forEach(function (r) {
+                if (r.marker) map.removeLayer(r.marker);
+            });
+            state.rows = [];
+            buildRows();
+            route();
+        });
+        el('textBtn').addEventListener('click', function () {
+            el('moreMenu').hidden = true;
+            store.set('sharp', !store.get('sharp', true));
+            setTiles();
+        });
+        el('textBtn').textContent = store.get('sharp', true) ? 'Larger map text' : 'Sharper map';
+        el('gpxBtn').addEventListener('click', function () {
+            el('moreMenu').hidden = true;
+            gpx();
+        });
+        listenForOpens();
+        window.cbbOpen = opened; // for testing in a browser: cbbOpen({ uri: 'geo:0,0?q=Oranienstraße 10' })
+        el('rideBtn').hidden = !native();
+        el('rideBtn').parentNode.hidden = !native();
+        el('moreBtn').addEventListener('click', function (e) {
+            e.stopPropagation();
+            el('moreMenu').hidden = !el('moreMenu').hidden;
+        });
+        document.addEventListener('pointerdown', function (e) {
+            if (!e.target.closest('#moreMenu, #moreBtn')) el('moreMenu').hidden = true;
+        });
+        el('rideBtn').addEventListener('click', ride);
+        window.addEventListener('resize', function () {
+            if ($sheet.getAttribute('aria-hidden') === 'false') setPeek(true);
+        });
         initSheetDrag(); // drag anywhere on the sheet chrome (also taps to toggle)
         initPlannerFold();
         updateSummary();

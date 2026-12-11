@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Chaos Bike's icon: a rider with a spark, white on green; drawn in the adaptive icon's 66 dp safe zone -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:translateX="27" android:translateY="28" android:scaleX="2.25" android:scaleY="2.25">
+        <path android:fillColor="#FFFFFF"
+            android:pathData="M5,20.5A3.5,3.5 0,1 1,5 13.5a3.5,3.5 0,0 1,0 7Zm0,-1.5a2,2 0,1 0,0 -4,2 2,0 0,0 0,4Zm14,1.5a3.5,3.5 0,1 1,0 -7,3.5 3.5,0 0,1 0,7Zm0,-1.5a2,2 0,1 0,0 -4,2 2,0 0,0 0,4ZM15,5.5a1.5,1.5 0,1 1,0 -3,1.5 1.5,0 0,1 0,3ZM10.6,8.1 L8.3,10.4 11,12.6V17H9.5v-3.7L6.3,10.8a1.3,1.3 0,0 1,-0.1 -1.9l3.4,-3.4a1.3,1.3 0,0 1,1.9 0L13.8,7.8c0.7,0.7 1.6,1.2 2.7,1.2v1.5c-1.6,0 -3,-0.7 -4,-1.7l-1.9,-0.7Z" />
+        <path android:fillColor="#B8F5C8"
+            android:pathData="M18.5,1.5l0.8,1.9 1.9,0.8 -1.9,0.8 -0.8,1.9 -0.8,-1.9 -1.9,-0.8 1.9,-0.8z" />
+    </group>
+</vector>

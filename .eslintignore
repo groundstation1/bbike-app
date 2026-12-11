@@ -5,3 +5,8 @@ dist/brouter-web.js
 dist/turf.min.js
 dist/core-js-bundle.min.js
 dist/regenerator-runtime.js
+assemble-www.mjs
+serve-www.mjs
+www/
+android/app/build/
+android/app/src/main/assets/public/
